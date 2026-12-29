@@ -13,6 +13,10 @@ services:
       - redis-server
       - --appendonly
       - "yes"
+      - --maxmemory
+      - "128mb"
+      - --maxmemory-policy
+      - noeviction
 
     volumes:
       - redis_data:/data

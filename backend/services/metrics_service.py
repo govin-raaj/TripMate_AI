@@ -1,5 +1,6 @@
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from redis.exceptions import RedisError
 from services.redis_client import redis_client
@@ -8,14 +9,15 @@ logger = logging.getLogger(__name__)
 
 METRICS_PREFIX = "tripmate:metrics:v1"
 
+METRICS_RETENTION_DAYS = 7
+METRICS_RETENTION_SECONDS = METRICS_RETENTION_DAYS * 24 * 60 * 60
+
 METRIC_NAMES = (
     "hits",
     "misses",
     "sets",
     "errors",
 )
-
-
 
 CACHE_NAMESPACES = (
     "tavily:search",
@@ -32,94 +34,88 @@ EXTERNAL_API_PROVIDERS = (
 )
 
 
-def increment_namespace_metric(
-    namespace: str,
+def _get_recent_metric_days():
+    """Return the last seven UTC calendar dates, including today."""
+    today = datetime.now(timezone.utc).date()
+
+    return [
+        today - timedelta(days=offset)
+        for offset in range(METRICS_RETENTION_DAYS - 1, -1, -1)
+    ]
+
+
+def _increment_daily_metric(
+    prefix: str,
     name: str,
     amount: int = 1,
 ) -> bool:
-    """
-    Increment a cache metric for a specific namespace.
-    """
+    """Atomically increment a daily metric and refresh its seven-day TTL."""
+    bucket_date = datetime.now(timezone.utc).date()
+    today = bucket_date.isoformat()
+    key = f"{prefix}:{today}:{name}"
 
-    if namespace not in CACHE_NAMESPACES:
-        raise ValueError(
-            f"Invalid cache namespace: {namespace}"
-        )
-
-    if name not in METRIC_NAMES:
-        raise ValueError(
-            f"Invalid metric name: {name}"
-        )
-
-    if amount <= 0:
-        raise ValueError(
-            "Amount must be greater than zero"
-        )
-
-    key = (
-        f"{METRICS_PREFIX}:namespace:"
-        f"{namespace}:{name}"
+    # Keep each daily bucket until midnight UTC after its 7-day window.
+    expiry_date = bucket_date + timedelta(days=METRICS_RETENTION_DAYS)
+    expiry_at = datetime.combine(
+        expiry_date,
+        datetime.min.time(),
+        tzinfo=timezone.utc,
     )
 
     try:
-        redis_client.incrby(key, amount)
+        with redis_client.pipeline(transaction=True) as pipeline:
+            pipeline.incrby(key, amount)
+            pipeline.expireat(key, int(expiry_at.timestamp()))
+            pipeline.execute()
+
         return True
 
     except RedisError as exc:
         logger.warning(
-            "Failed to increment namespace metric "
-            "%s/%s: %s",
-            namespace,
+            "Failed to increment metric %s/%s: %s",
+            prefix,
             name,
             exc,
         )
         return False
 
 
+def _read_daily_metrics(
+    prefix: str,
+    names: tuple,
+) -> dict:
+    """Aggregate metric counters for the last seven UTC calendar days."""
+    days = _get_recent_metric_days()
 
-def increment_external_api_call(
-    provider: str,
+    keys = [
+        f"{prefix}:{day.isoformat()}:{name}"
+        for day in days
+        for name in names
+    ]
+
+    values = redis_client.mget(keys)
+
+    totals = {name: 0 for name in names}
+
+    for day_index in range(len(days)):
+        for metric_index, name in enumerate(names):
+            value = values[day_index * len(names) + metric_index]
+
+            if value is not None:
+                totals[name] += int(value)
+
+    return totals
+
+
+def increment_namespace_metric(
+    namespace: str,
+    name: str,
     amount: int = 1,
 ) -> bool:
-    """
-    Increment the number of actual external API calls.
-    """
+    """Increment a cache metric for a specific namespace."""
 
-    if provider not in EXTERNAL_API_PROVIDERS:
-        raise ValueError(
-            f"Invalid API provider: {provider}"
-        )
-
-    if amount <= 0:
-        raise ValueError(
-            "Amount must be greater than zero"
-        )
-
-    key = (
-        f"{METRICS_PREFIX}:external_api:"
-        f"{provider}:calls"
-    )
-
-    try:
-        redis_client.incrby(key, amount)
-        return True
-
-    except RedisError as exc:
-        logger.warning(
-            "Failed to increment external API metric "
-            "%s: %s",
-            provider,
-            exc,
-        )
-        return False
-
-
-def increment_metric(name: str, amount: int = 1) -> bool:
-    """
-    Atomically increment a Redis monitoring counter.
-
-    Returns True if successful, otherwise False.
-    """
+    if namespace not in CACHE_NAMESPACES:
+        raise ValueError(f"Invalid cache namespace: {namespace}")
 
     if name not in METRIC_NAMES:
         raise ValueError(f"Invalid metric name: {name}")
@@ -127,46 +123,54 @@ def increment_metric(name: str, amount: int = 1) -> bool:
     if amount <= 0:
         raise ValueError("Amount must be greater than zero")
 
-    key = f"{METRICS_PREFIX}:cache:{name}"
+    prefix = f"{METRICS_PREFIX}:namespace:{namespace}"
 
-    try:
-        redis_client.incrby(key, amount)
-        return True
+    return _increment_daily_metric(prefix, name, amount)
 
-    except RedisError as exc:
-        logger.warning(
-            "Failed to increment cache metric %s: %s",
-            name,
-            exc,
-        )
-        return False
 
+def increment_external_api_call(
+    provider: str,
+    amount: int = 1,
+) -> bool:
+    """Increment the number of actual external API calls."""
+
+    if provider not in EXTERNAL_API_PROVIDERS:
+        raise ValueError(f"Invalid API provider: {provider}")
+
+    if amount <= 0:
+        raise ValueError("Amount must be greater than zero")
+
+    prefix = f"{METRICS_PREFIX}:external_api:{provider}"
+
+    return _increment_daily_metric(prefix, "calls", amount)
+
+
+def increment_metric(name: str, amount: int = 1) -> bool:
+    """Increment a global cache monitoring counter."""
+
+    if name not in METRIC_NAMES:
+        raise ValueError(f"Invalid cache metric: {name}")
+
+    if amount <= 0:
+        raise ValueError("Amount must be greater than zero")
+
+    prefix = f"{METRICS_PREFIX}:cache"
+
+    return _increment_daily_metric(prefix, name, amount)
 
 
 def get_cache_metrics() -> dict:
-    """
-    Retrieve cache monitoring counters and calculate ratios.
-    """
-
-    keys = [
-        f"{METRICS_PREFIX}:cache:{name}"
-        for name in METRIC_NAMES
-    ]
+    """Return global cache metrics aggregated over the last seven days."""
 
     try:
-        # Explicitly verify Redis availability.
         redis_client.ping()
 
-        values = redis_client.mget(keys)
-
-        metrics = {
-            name: int(value) if value is not None else 0
-            for name, value in zip(METRIC_NAMES, values)
-        }
-
-        total_requests = (
-            metrics["hits"] + metrics["misses"]
+        metrics = _read_daily_metrics(
+            f"{METRICS_PREFIX}:cache",
+            METRIC_NAMES,
         )
+
+        total_requests = metrics["hits"] + metrics["misses"]
 
         hit_ratio = (
             metrics["hits"] / total_requests * 100
@@ -190,10 +194,7 @@ def get_cache_metrics() -> dict:
         return metrics
 
     except (RedisError, ValueError) as exc:
-        logger.warning(
-            "Failed to retrieve cache metrics: %s",
-            exc
-        )
+        logger.warning("Failed to retrieve cache metrics: %s", exc)
 
         return {
             "hits": 0,
@@ -207,11 +208,8 @@ def get_cache_metrics() -> dict:
         }
 
 
-
 def get_namespace_cache_metrics() -> dict:
-    """
-    Retrieve cache metrics separately for each namespace.
-    """
+    """Return namespace-level metrics for the last seven days."""
 
     result = {}
 
@@ -219,35 +217,25 @@ def get_namespace_cache_metrics() -> dict:
         redis_client.ping()
 
         for namespace in CACHE_NAMESPACES:
-            keys = [
-                (
-                    f"{METRICS_PREFIX}:namespace:"
-                    f"{namespace}:{name}"
-                )
-                for name in METRIC_NAMES
-            ]
+            prefix = f"{METRICS_PREFIX}:namespace:{namespace}"
 
-            values = redis_client.mget(keys)
-
-            metrics = {
-                name: int(value) if value is not None else 0
-                for name, value in zip(METRIC_NAMES, values)
-            }
-
-            total_requests = (
-                metrics["hits"] + metrics["misses"]
+            metrics = _read_daily_metrics(
+                prefix,
+                METRIC_NAMES,
             )
+
+            total_requests = metrics["hits"] + metrics["misses"]
 
             metrics["total_requests"] = total_requests
 
             metrics["hit_ratio"] = round(
                 metrics["hits"] / total_requests * 100,
-                2
+                2,
             ) if total_requests else 0.0
 
             metrics["miss_ratio"] = round(
                 metrics["misses"] / total_requests * 100,
-                2
+                2,
             ) if total_requests else 0.0
 
             result[namespace] = metrics
@@ -260,7 +248,7 @@ def get_namespace_cache_metrics() -> dict:
     except (RedisError, ValueError) as exc:
         logger.warning(
             "Failed to retrieve namespace metrics: %s",
-            exc
+            exc,
         )
 
         return {
@@ -269,30 +257,20 @@ def get_namespace_cache_metrics() -> dict:
         }
 
 def get_external_api_metrics() -> dict:
-    """
-    Retrieve external API call counters for all providers.
-    """
-
-    keys = [
-        (
-            f"{METRICS_PREFIX}:external_api:"
-            f"{provider}:calls"
-        )
-        for provider in EXTERNAL_API_PROVIDERS
-    ]
+    """Return external API call metrics for the last seven days."""
 
     try:
         redis_client.ping()
 
-        values = redis_client.mget(keys)
+        provider_metrics = {}
 
-        provider_metrics = {
-            provider: int(value) if value is not None else 0
-            for provider, value in zip(
-                EXTERNAL_API_PROVIDERS,
-                values,
-            )
-        }
+        for provider in EXTERNAL_API_PROVIDERS:
+            prefix = f"{METRICS_PREFIX}:external_api:{provider}"
+
+            provider_metrics[provider] = _read_daily_metrics(
+                prefix,
+                ("calls",),
+            )["calls"]
 
         total_calls = sum(provider_metrics.values())
 
@@ -318,7 +296,7 @@ def get_external_api_metrics() -> dict:
         }
 
 def get_all_metrics() -> dict:
-    """Return combined global cache and external API metrics."""
+    """Return combined metrics for the last seven days."""
 
     cache = get_cache_metrics()
     namespace_data = get_namespace_cache_metrics()

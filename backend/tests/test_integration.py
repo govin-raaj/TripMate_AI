@@ -23,6 +23,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from dotenv import load_dotenv
@@ -37,10 +38,15 @@ from services.cache_service import (
 from services.metrics_service import (
     METRIC_NAMES,
     METRICS_PREFIX,
+    METRICS_RETENTION_SECONDS,
     get_cache_metrics,
+    get_external_api_metrics,
     get_namespace_cache_metrics,
+    increment_external_api_call,
     increment_metric,
+    increment_namespace_metric,
 )
+import services.metrics_service as metrics_service
 from services.redis_client import check_redis_connection, redis_client
 
 
@@ -69,7 +75,19 @@ def _load_mcp_client(monkeypatch):
 
 
 def _reset_global_cache_metrics() -> list[str]:
-    keys = [f"{METRICS_PREFIX}:cache:{name}" for name in METRIC_NAMES]
+    today = datetime.now(timezone.utc).date()
+
+    days = [
+        (today - timedelta(days=offset)).isoformat()
+        for offset in range(7)
+    ]
+
+    keys = [
+        f"{METRICS_PREFIX}:cache:{day}:{name}"
+        for day in days
+        for name in METRIC_NAMES
+    ]
+
     redis_client.delete(*keys)
     return keys
 
@@ -469,3 +487,58 @@ def test_real_redis_outage_fallback_manual_only():
         {"message": "fallback"},
         ttl=60,
     ) is False
+
+def test_metrics_counters_have_seven_day_ttl(monkeypatch):
+    test_prefix = (
+        f"tripmate:test:metrics-retention:{uuid.uuid4().hex}"
+    )
+
+    monkeypatch.setattr(
+        metrics_service,
+        "METRICS_PREFIX",
+        test_prefix,
+    )
+
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    keys = [
+        f"{test_prefix}:cache:{today}:hits",
+        f"{test_prefix}:namespace:weather:current:{today}:hits",
+        f"{test_prefix}:external_api:openweather:{today}:calls",
+    ]
+
+    try:
+        assert increment_metric("hits")
+
+        assert increment_namespace_metric(
+            "weather:current",
+            "hits",
+        )
+
+        assert increment_external_api_call("openweather")
+
+        # Verify every daily metrics key has a seven-day expiry.
+        for key in keys:
+            ttl = redis_client.ttl(key)
+
+            assert 0 < ttl <= METRICS_RETENTION_SECONDS
+
+        # Verify daily aggregation through existing getters.
+        assert metrics_service.get_cache_metrics()["hits"] == 1
+
+        namespace_metrics = metrics_service.get_namespace_cache_metrics()
+
+        assert (
+            namespace_metrics["namespaces"]["weather:current"]["hits"]
+            == 1
+        )
+
+        external_metrics = get_external_api_metrics()
+
+        assert (
+            external_metrics["external_api_calls"]["openweather"]
+            == 1
+        )
+
+    finally:
+        redis_client.delete(*keys)

@@ -189,13 +189,15 @@ def get_forecast(
         blocking_timeout=25,
     ) as acquired:
 
-        if acquired:
+        # Always recheck cache after acquiring or waiting for lock.
+        # Another worker may have populated the cache while we waited.
+        cached_data = cache_get(
+            cache_key,
+            track_metrics=False
+        )
 
-            # Double-check cache after acquiring lock
-            cached_data = cache_get(cache_key, track_metrics=False)
-
-            if cached_data is not None:
-                return cached_data
+        if cached_data is not None:
+            return cached_data
 
         # Fetch forecast if cache is still empty
         increment_external_api_call("openweather")
