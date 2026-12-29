@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -6,9 +7,28 @@ import requests
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
-
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+BACKEND_DIR = BASE_DIR.parent
+
+# Allow the MCP subprocess to import backend/services.
+sys.path.insert(0, str(BACKEND_DIR))
+
+# Load backend configuration.
+for env_path in (
+    BASE_DIR / ".env",
+    BACKEND_DIR / ".env",
+):
+    if env_path.exists():
+        load_dotenv(env_path)
+        break
+
+from services.cache_service import (
+    cache_get,
+    cache_set,
+    cache_lock,
+    generate_cache_key,
+)
+from services.metrics_service import increment_external_api_call
 
 mcp = FastMCP("Weather MCP Server")
 
@@ -17,6 +37,8 @@ OPENWEATHER_API_KEY = os.getenv(
 )
 
 REQUEST_TIMEOUT_SECONDS = 20
+CURRENT_WEATHER_TTL = 300
+FORECAST_TTL = 1800
 
 
 def _get_api_key() -> str:
@@ -65,82 +87,152 @@ def _request_json(
         ) from exc
 
 
+
+
 @mcp.tool()
 def get_current_weather(
     city: str,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Return the current weather for a city."""
+    """Return current weather with Redis caching and locking."""
 
     city = city.strip()
 
     if not city:
-        raise ValueError(
-            "city cannot be empty"
-        )
+        raise ValueError("city cannot be empty")
 
-    data = _request_json(
-        "https://api.openweathermap.org/data/2.5/weather",
-        {
-            "q": city,
-            "appid": _get_api_key(),
-            "units": "metric",
-        },
+    cache_key = generate_cache_key(
+        "weather:current",
+        {"city": city.lower()}
     )
 
-    return {
-        "city": data["name"],
-        "temperature_c": data["main"]["temp"],
-        "feels_like_c": data["main"]["feels_like"],
-        "humidity": data["main"]["humidity"],
-        "condition": data["weather"][0]["description"],
-        "wind_speed": data["wind"]["speed"],
-    }
+    # First cache check
+    cached_data = cache_get(cache_key, request_id=request_id)
+
+    if cached_data is not None:
+        return cached_data
+
+    # Acquire distributed lock
+    with cache_lock(
+        cache_key,
+        timeout=30,
+        blocking_timeout=25,
+    ) as acquired:
+
+        # Check cache again after acquiring or waiting for lock
+        cached_data = cache_get(
+            cache_key,
+            track_metrics=False
+        )
+
+        if cached_data is not None:
+            return cached_data
+
+        # If Redis lock is unavailable, fall back to API
+        increment_external_api_call("openweather")
+
+        data = _request_json(
+            "https://api.openweathermap.org/data/2.5/weather",
+            {
+                "q": city,
+                "appid": _get_api_key(),
+                "units": "metric",
+            },
+        )
+
+        result = {
+            "city": data["name"],
+            "temperature_c": data["main"]["temp"],
+            "feels_like_c": data["main"]["feels_like"],
+            "humidity": data["main"]["humidity"],
+            "condition": data["weather"][0]["description"],
+            "wind_speed": data["wind"]["speed"],
+        }
+
+        cache_set(
+            cache_key,
+            result,
+            ttl=CURRENT_WEATHER_TTL,
+            request_id=request_id,
+        )
+
+        return result
 
 
 @mcp.tool()
 def get_forecast(
     city: str,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """
-    Return the first five three-hour
-    forecast entries for a city.
-    """
+    """Return weather forecast with Redis caching and locking."""
 
     city = city.strip()
 
     if not city:
-        raise ValueError(
-            "city cannot be empty"
-        )
+        raise ValueError("city cannot be empty")
 
-    data = _request_json(
-        "https://api.openweathermap.org/data/2.5/forecast",
-        {
-            "q": city,
-            "appid": _get_api_key(),
-            "units": "metric",
-        },
+    cache_key = generate_cache_key(
+        "weather:forecast",
+        {"city": city.lower()}
     )
 
-    forecast = [
-        {
-            "datetime": item["dt_txt"],
-            "temperature_c": item["main"]["temp"],
-            "condition": item["weather"][0]["description"],
-        }
-        for item in data.get("list", [])[:5]
-    ]
+    # First cache check
+    cached_data = cache_get(cache_key,request_id=request_id,)
 
-    return {
-        "city": data.get(
-            "city",
-            {},
-        ).get(
-            "name",
-            city,
-        ),
-        "forecast": forecast,
-    }
+    if cached_data is not None:
+        return cached_data
+
+    # Acquire distributed lock
+    with cache_lock(
+        cache_key,
+        timeout=30,
+        blocking_timeout=25,
+    ) as acquired:
+
+        if acquired:
+
+            # Double-check cache after acquiring lock
+            cached_data = cache_get(cache_key, track_metrics=False)
+
+            if cached_data is not None:
+                return cached_data
+
+        # Fetch forecast if cache is still empty
+        increment_external_api_call("openweather")
+        data = _request_json(
+            "https://api.openweathermap.org/data/2.5/forecast",
+            {
+                "q": city,
+                "appid": _get_api_key(),
+                "units": "metric",
+            },
+        )
+
+        forecast = [
+            {
+                "datetime": item["dt_txt"],
+                "temperature_c": item["main"]["temp"],
+                "condition": item["weather"][0]["description"],
+            }
+            for item in data.get("list", [])[:5]
+        ]
+
+        result = {
+            "city": data.get(
+                "city", {}
+            ).get("name", city),
+            "forecast": forecast,
+        }
+
+        cache_set(
+            cache_key,
+            result,
+            ttl=FORECAST_TTL,
+            request_id=request_id,
+        )
+
+        return result
+
 
 
 if __name__ == "__main__":

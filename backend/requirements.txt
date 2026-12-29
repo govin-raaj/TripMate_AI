@@ -18,3 +18,4 @@ python-dotenv==1.2.2
 requests==2.34.2
 tavily-python==0.7.24
 uvicorn==0.48.0
+redis[hiredis]>=5.0

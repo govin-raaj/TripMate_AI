@@ -14,8 +14,6 @@ import json
 import re
 import ast
 import time
-import psycopg
-from psycopg.rows import dict_row
 from langgraph.graph import StateGraph, START, END
 from pymongo import MongoClient
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -35,7 +33,7 @@ from client.mcp_client import (
     forecast_mcp_search,
     weather_mcp_search,
 )
-
+from services.metrics_service import increment_external_api_call
 
 def get_mongodb_uri():
     mongodb_uri = os.getenv("MONGODB_URI")
@@ -55,8 +53,8 @@ if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
 
 GROQ_TPM_LIMIT = 8000
-GROQ_MAX_OUTPUT_TOKENS = 2200  
-GROQ_MAX_INPUT_TOKENS = 4800   
+GROQ_MAX_OUTPUT_TOKENS = 2200
+GROQ_MAX_INPUT_TOKENS = 4800
 _tpm_events: list[tuple[float, int]] = []
 
 # =========================
@@ -74,6 +72,7 @@ llm = ChatGroq(
 class TravelState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], operator.add]
     user_query: str
+    request_id: str | None
 
     # Supervisor + guardrail state
     guardrail_allowed: bool
@@ -247,6 +246,7 @@ def _llm_text(system_prompt: str, user_prompt: str) -> str:
             + GROQ_MAX_OUTPUT_TOKENS
         )
         try:
+            increment_external_api_call("groq")
             response = llm.invoke(
                 [
                     SystemMessage(content=system_fitted),
@@ -501,13 +501,13 @@ def _extract_structured_plan(text: str) -> dict[str, Any] | None:
 def _validate_trip_plan_completeness(plan: dict[str, Any]) -> tuple[bool, list[str]]:
     """Check if trip plan JSON has all critical sections populated."""
     missing_sections = []
-    
+
     # Required sections
     required = ["headline", "overview", "flights", "hotels", "itinerary", "budget"]
     for section in required:
         if not plan.get(section):
             missing_sections.append(section)
-    
+
     # Check nested completeness
     if plan.get("flights"):
         flights = plan["flights"]
@@ -515,7 +515,7 @@ def _validate_trip_plan_completeness(plan: dict[str, Any]) -> tuple[bool, list[s
             for key in ["route", "airlines", "duration"]:
                 if not flights.get(key):
                     missing_sections.append(f"flights.{key}")
-    
+
     if plan.get("itinerary"):
         itinerary = plan["itinerary"]
         if isinstance(itinerary, list) and len(itinerary) > 0:
@@ -526,13 +526,13 @@ def _validate_trip_plan_completeness(plan: dict[str, Any]) -> tuple[bool, list[s
                         missing_sections.append(f"itinerary[0].{key}")
         else:
             missing_sections.append("itinerary (empty)")
-    
+
     if plan.get("budget"):
         budget = plan["budget"]
         if isinstance(budget, dict):
             if "feasible" not in budget or not budget.get("total_estimate"):
                 missing_sections.append("budget (incomplete)")
-    
+
     is_complete = len(missing_sections) == 0
     return is_complete, missing_sections
 
@@ -695,7 +695,7 @@ def guardrail_blocked_agent(state: TravelState):
 
 
 # =========================
-# Flight Agent 
+# Flight Agent
 # =========================
 FLIGHT_AGENT_PROMPT = """You are a flight expert. Write brief traveler-friendly notes.
 
@@ -714,13 +714,13 @@ Cover:
 If no live prices, say so clearly."""
 
 
-def flight_agent(state: TravelState):
+async def flight_agent(state: TravelState):
     print("\nINSIDE FLIGHT AGENT\n")
     query = state["user_query"]
 
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
+        airports = await aviation_mcp_call("list_airports")
+        airlines = await aviation_mcp_call("list_airlines")
 
         print("\nAIRPORTS:", airports)
         print("\nAIRLINES:", airlines)
@@ -746,9 +746,9 @@ def flight_agent(state: TravelState):
 
 
 # =========================
-# Hotel Agent 
+# Hotel Agent
 # =========================
-def hotel_agent(state: TravelState):
+async def hotel_agent(state: TravelState):
     print("\nInside Hotel agent\n")
     query = (
         f"Best hotels for "
@@ -756,9 +756,7 @@ def hotel_agent(state: TravelState):
     )
 
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
-        )
+        hotel_results = await tavily_mcp_search(query, request_id=state.get("request_id"),)
         print(hotel_results)
 
     except Exception as exc:
@@ -791,22 +789,19 @@ def hotel_agent(state: TravelState):
 
 
 # =========================
-# Weather Agent 
+# Weather Agent
 # =========================
-def weather_agent(state: TravelState):
+async def weather_agent(state: TravelState):
     print("\nInside weather agent\n")
     city = extract_destination(
-        state["user_query"]
+        state["user_query"],
+        request_id=state.get("request_id"),
     )
 
     try:
-        weather_data = asyncio.run(
-            weather_mcp_search(city)
-        )
+        weather_data = await weather_mcp_search(city, request_id=state.get("request_id"),)
 
-        forecast_data = asyncio.run(
-            forecast_mcp_search(city)
-        )
+        forecast_data = await forecast_mcp_search(city, request_id=state.get("request_id"),)
 
         weather_results = _clip_text(
             f"Current Weather:\n{_compact_tool_output(weather_data, 700)}\n\n"
@@ -840,7 +835,7 @@ def weather_agent(state: TravelState):
 
 
 # =========================
-# Budget Agent 
+# Budget Agent
 # =========================
 def budget_agent(state: TravelState):
     print("\nInside Budget agent\n")
@@ -870,20 +865,63 @@ Use approximate costs; label estimates clearly."""
 
 
 # =========================
-# Itinerary Agent 
+# Itinerary Agent
 # =========================
+
 def itinerary_agent(state: TravelState):
     print("\nInside Itinerary agent\n")
+
+    revision_feedback = str(
+        state.get("human_feedback", "")
+    ).strip()
+
+    previous_draft = _clip_text(
+        str(state.get("itinerary", "")),
+        1200,
+    )
+
+    if revision_feedback:
+        revision_context = f"""
+This is a revised itinerary.
+
+The user requested these specific changes:
+{_clip_text(revision_feedback, 500)}
+
+Previous draft:
+{previous_draft}
+
+IMPORTANT:
+- Apply the user's requested changes carefully.
+- Preserve the original destination, duration and travel requirements.
+- Keep useful details from the previous draft unless they conflict
+  with the user's feedback.
+- Return the complete updated itinerary.
+- This is still a DRAFT. It must be reviewed by the user again.
+"""
+    else:
+        revision_context = """
+This is the initial itinerary draft.
+Create a complete travel plan based on the original request.
+"""
+
     prompt = f"""{TRIP_PLAN_JSON_INSTRUCTIONS}
 
-Draft travel itinerary.
+{revision_context}
 
-Query: {_clip_text(str(state.get('user_query', '')), 600)}
-Flights: {_clip_text(str(state.get('flight_results', '')), 800)}
-Hotels: {_clip_text(str(state.get('hotel_results', '')), 800)}
-Budget: {_clip_text(str(state.get('budget_results', '')), 600)}
+Original Query:
+{_clip_text(str(state.get('user_query', '')), 600)}
 
-Return JSON only. No markdown."""
+Flights:
+{_clip_text(str(state.get('flight_results', '')), 800)}
+
+Hotels:
+{_clip_text(str(state.get('hotel_results', '')), 800)}
+
+Budget:
+{_clip_text(str(state.get('budget_results', '')), 600)}
+
+Return JSON only. No markdown.
+"""
 
     response_text = _llm_text(
         "You are a travel concierge. Return strict JSON only.",
@@ -891,22 +929,27 @@ Return JSON only. No markdown."""
     )
 
     approval_request = (
-        "Take a look at this draft trip. Approve it or tell us what to change."
+        "Review the updated itinerary. "
+        "Approve it or request further changes."
+        if revision_feedback
+        else "Take a look at this draft trip. "
+             "Approve it or tell us what to change."
     )
 
     return {
         "itinerary": response_text,
         "approval_request": approval_request,
-        "messages": [AIMessage(content="Draft itinerary created for human review.")],
+        "messages": [
+            AIMessage(content="Draft itinerary created for human review.")
+        ],
         "llm_calls": state.get("llm_calls", 0) + 1,
     }
-
 
 # =========================
 # Human-in-the-Loop approval
 # =========================
 def human_approval_agent(state: TravelState):
-    
+
     review = interrupt(
         {
             "question": "Do you approve this itinerary?",
@@ -1007,6 +1050,12 @@ def route_after_agent(current_agent: str):
 
     return route
 
+def route_after_human_approval(state: TravelState) -> str:
+    if state.get("approved") is True:
+        return "final_agent"
+
+    return "itinerary_agent"
+
 
 # =========================
 # Build Graph
@@ -1040,9 +1089,17 @@ graph.add_conditional_edges(
 )
 
 graph.add_edge("itinerary_agent", "human_approval")
-graph.add_edge("human_approval", "final_agent")
+
+graph.add_conditional_edges(
+    "human_approval",
+    route_after_human_approval,
+    {
+        "itinerary_agent": "itinerary_agent",
+        "final_agent": "final_agent",
+    },
+)
+
 graph.add_edge("final_agent", END)
-graph.add_edge("guardrail_blocked", END)
 
 
 # =========================
@@ -1089,7 +1146,7 @@ def _serialize_result(
     structured_plan = _extract_structured_plan(answer) or _extract_structured_plan(
         itinerary_text
     )
-    
+
     # Validate plan completeness
     plan_is_complete = False
     missing_fields = []
@@ -1097,7 +1154,7 @@ def _serialize_result(
         plan_is_complete, missing_fields = _validate_trip_plan_completeness(structured_plan)
         if not plan_is_complete:
             print(f"Warning: Incomplete trip plan. Missing: {', '.join(missing_fields)}")
-    
+
     friendly_answer = (
         _friendly_answer_from_plan(structured_plan) if structured_plan else ""
     )
@@ -1150,17 +1207,18 @@ def _serialize_result(
     }
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None):
+async def run_travel_agent(user_input: str, thread_id: str | None = None, request_id: str | None = None,):
     """Start a new travel-planning run and pause at human approval."""
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
     config = {"configurable": {"thread_id": thread_id}}
 
-    result = travel_graph.invoke(
+    result = await travel_graph.ainvoke(
         {
             "messages": [HumanMessage(content=user_input)],
             "user_query": user_input,
+            "request_id": request_id,
             "guardrail_allowed": True,
             "guardrail_reason": "",
             "selected_agents": [],
@@ -1183,7 +1241,100 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
     return _serialize_result(result, thread_id)
 
 
-def resume_travel_agent(
+async def stream_travel_agent(
+    user_input: str,
+    thread_id: str | None = None,
+    request_id: str | None = None,
+):
+    """Stream real LangGraph node execution events for one travel request."""
+
+    if not thread_id:
+        thread_id = f"user_{uuid.uuid4().hex}"
+
+    config = {"configurable": {"thread_id": thread_id}}
+
+    initial_state = {
+        "messages": [HumanMessage(content=user_input)],
+        "user_query": user_input,
+        "request_id": request_id,
+        "guardrail_allowed": True,
+        "guardrail_reason": "",
+        "selected_agents": [],
+        "trip_constraints": _empty_constraints(),
+        "supervisor_reasoning": "",
+        "flight_results": "",
+        "hotel_results": "",
+        "weather_results": "",
+        "budget_results": "",
+        "itinerary": "",
+        "approval_request": "",
+        "approved": False,
+        "human_feedback": "",
+        "final_response": "",
+        "llm_calls": 0,
+    }
+
+    last_state = {}
+    last_interrupts = []
+
+    async for chunk in travel_graph.astream(
+        initial_state,
+        config=config,
+        stream_mode=["tasks", "values"],
+        version="v2",
+    ):
+        if not isinstance(chunk, dict):
+            continue
+
+        chunk_type = chunk.get("type")
+        data = chunk.get("data") or {}
+
+        if not isinstance(data, dict):
+            continue
+
+        # Keep the latest graph state internally.
+        if chunk_type == "values":
+            last_state = data
+            continue
+
+        if chunk_type != "tasks":
+            continue
+
+        agent_name = data.get("name")
+
+        if not agent_name:
+            continue
+
+        interrupts = data.get("interrupts") or []
+
+        if interrupts:
+            status = "waiting_approval"
+            last_interrupts = interrupts
+        elif data.get("error") is not None:
+            status = "failed"
+        elif "result" in data:
+            status = "completed"
+        else:
+            status = "running"
+
+        yield {
+            "event": "agent",
+            "request_id": request_id,
+            "thread_id": thread_id,
+            "agent": agent_name,
+            "status": status,
+        }
+
+    if last_interrupts and "__interrupt__" not in last_state:
+        last_state["__interrupt__"] = last_interrupts
+
+    yield {
+        "event": "result",
+        "request_id": request_id,
+        "data": _serialize_result(last_state, thread_id),
+    }
+
+async def resume_travel_agent(
     thread_id: str,
     approved: bool,
     feedback: str = "",
@@ -1193,7 +1344,7 @@ def resume_travel_agent(
         raise ValueError("thread_id is required to resume a travel plan.")
 
     config = {"configurable": {"thread_id": thread_id}}
-    result = travel_graph.invoke(
+    result = await travel_graph.ainvoke(
         Command(
             resume={
                 "approved": approved,

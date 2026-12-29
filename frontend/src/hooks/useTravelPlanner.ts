@@ -1,8 +1,17 @@
 import { useState, useCallback } from 'react';
 import { travelService } from '../api/travelService.ts';
-import type { TravelResponse } from '../api/travelService.ts';
-import { parseStructuredPlan, validatePlanCompleteness } from '../types/travel.ts';
-import type { StructuredPlan, ResponseMetadata } from '../types/travel.ts';
+import type {
+  TravelResponse,
+  TravelStreamEvent,
+} from '../api/travelService.ts';
+import {
+  parseStructuredPlan,
+  validatePlanCompleteness,
+} from '../types/travel.ts';
+import type {
+  StructuredPlan,
+  ResponseMetadata,
+} from '../types/travel.ts';
 
 export interface Message {
   id: string;
@@ -12,22 +21,29 @@ export interface Message {
   threadId?: string;
   plan?: StructuredPlan | null;
   approvalRequest?: string;
+  approvalStatus?: 'pending' | 'approved';
   metadata?: ResponseMetadata;
 }
+
 
 export function useTravelPlanner() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [currentThreadId, setCurrentThreadId] = useState<string | null>(null);
+  const [streamEvents, setStreamEvents] = useState<TravelStreamEvent[]>([]);
 
-  /**
-   * Extract and validate response metadata from API response
-   */
+  const startNewTrip = useCallback(() => {
+  setMessages([]);
+  setCurrentThreadId(null);
+  setError(null);
+  setStreamEvents([]);
+}, []);
+
   const extractMetadata = useCallback((response: TravelResponse): ResponseMetadata => {
     const missingFields = response.missing_fields || [];
     const planIsComplete = response.plan_is_complete !== false;
-    
+
     return {
       planIsComplete,
       missingFields,
@@ -38,26 +54,32 @@ export function useTravelPlanner() {
     };
   }, []);
 
-  /**
-   * Process API response and extract plan + metadata
-   */
   const processResponse = useCallback((response: TravelResponse) => {
     const parsedPlan = parseStructuredPlan(
-      response.structured_plan ?? response.plan ?? response.answer ?? response.itinerary
+      response.structured_plan ??
+      response.plan ??
+      response.answer ??
+      response.itinerary
     );
 
-    // Validate plan completeness
     const completeness = validatePlanCompleteness(parsedPlan);
-    
-    // Extract metadata
     const metadata = extractMetadata(response);
 
-    // Determine display content
-    let content = response.answer || response.message || 'I have processed your request.';
-    
-    // If we have a valid plan, use overview/headline instead of raw JSON
-    if (parsedPlan && (content.trim().startsWith('{') || content.includes('```json'))) {
-      content = parsedPlan.overview || parsedPlan.headline || 'Here is your custom travel plan.';
+    let content =
+      response.answer ||
+      response.message ||
+      'I have processed your request.';
+
+
+
+    if (
+      parsedPlan &&
+      (content.trim().startsWith('{') || content.includes('```json'))
+    ) {
+      content =
+        parsedPlan.overview ||
+        parsedPlan.headline ||
+        'Here is your custom travel plan.';
     }
 
     return { parsedPlan, content, metadata, completeness };
@@ -67,6 +89,7 @@ export function useTravelPlanner() {
     async (text: string) => {
       setIsLoading(true);
       setError(null);
+      setStreamEvents([]);
 
       const userMsg: Message = {
         id: Date.now().toString(),
@@ -78,27 +101,41 @@ export function useTravelPlanner() {
       setMessages((prev) => [...prev, userMsg]);
 
       try {
-        const response: TravelResponse = await travelService.sendTravelRequest({
-          message: text,
-          thread_id: currentThreadId,
-        });
+        const response: TravelResponse =
+          await travelService.streamTravelRequest(
+            {
+              message: text,
+              thread_id: currentThreadId,
+            },
+            (event) => {
+              setStreamEvents((prev) => [...prev, event]);
+            }
+          );
 
         if (!response.success) {
           throw new Error(response.error || 'Something went wrong');
         }
 
-        const { parsedPlan, content, metadata, completeness } = processResponse(response);
+        const { parsedPlan, content, metadata, completeness } =
+          processResponse(response);
 
-        // Log completeness issues for debugging
         if (!completeness.isComplete) {
-          console.warn('Incomplete trip plan:', completeness.missingFields);
+          console.warn(
+            'Incomplete trip plan:',
+            completeness.missingFields
+          );
         }
+        const requiresApproval = Boolean(
+          response.requires_approval ||
+          response.status === 'awaiting_approval'
+        );
 
         const assistantMsg: Message = {
-          id: (Date.now() + 1).toString(),
+          id: `${Date.now()}-assistant`,
           role: 'assistant',
           content,
-          type: response.requires_approval || response.status === 'awaiting_approval' ? 'approval' : 'text',
+          type: requiresApproval ? 'approval' : 'text',
+          approvalStatus: requiresApproval ? 'pending' : undefined,
           threadId: response.thread_id || currentThreadId || undefined,
           plan: parsedPlan,
           approvalRequest: response.approval_request,
@@ -110,8 +147,12 @@ export function useTravelPlanner() {
         }
 
         setMessages((prev) => [...prev, assistantMsg]);
-      } catch (err: any) {
-        const errorMessage = err.message || 'Failed to process your request. Please try again.';
+      } catch (err: unknown) {
+        const errorMessage =
+          err instanceof Error
+            ? err.message
+            : 'Failed to process your request. Please try again.';
+
         setError(errorMessage);
         console.error('Error in sendMessage:', err);
       } finally {
@@ -128,48 +169,112 @@ export function useTravelPlanner() {
         return;
       }
 
+      // Capture the existing draft tile so the response updates that tile
+      // instead of appending a second assistant message.
+      const pendingMessage = [...messages]
+        .reverse()
+        .find(
+          (message) =>
+            message.role === 'assistant' &&
+            message.type === 'approval' &&
+            message.threadId === currentThreadId
+        );
+
       setIsLoading(true);
       setError(null);
+      // Approval currently uses the existing REST resume endpoint, not SSE.
+      // Clear the previous graph events so the loading card won't show a stale agent.
+      setStreamEvents([]);
 
       try {
-        const response: TravelResponse = await travelService.approveTravelPlan({
-          thread_id: currentThreadId,
-          approved,
-          feedback,
-        });
+        const response: TravelResponse =
+          await travelService.approveTravelPlan({
+            thread_id: currentThreadId,
+            approved,
+            feedback,
+          });
 
         if (!response.success) {
           throw new Error(response.error || 'Approval failed');
         }
 
-        const { parsedPlan, content, metadata, completeness } = processResponse(response);
+        const { parsedPlan, content, metadata, completeness } =
+          processResponse(response);
 
-        // Log completeness issues for debugging
         if (!completeness.isComplete) {
-          console.warn('Incomplete trip plan after approval:', completeness.missingFields);
+          console.warn(
+            'Incomplete trip plan after approval:',
+            completeness.missingFields
+          );
         }
 
+        const requiresApproval = Boolean(
+          response.requires_approval ||
+          response.status === 'awaiting_approval'
+        );
+
         const assistantMsg: Message = {
-          id: Date.now().toString(),
+          id: pendingMessage?.id || `${Date.now()}-assistant`,
           role: 'assistant',
           content,
-          type: response.requires_approval || response.status === 'awaiting_approval' ? 'approval' : 'text',
-          threadId: response.thread_id || currentThreadId || undefined,
+          type: requiresApproval ? 'approval' : 'text',
+          approvalStatus: requiresApproval
+            ? 'pending'
+            : approved
+              ? 'approved'
+              : undefined,
+          threadId: response.thread_id || currentThreadId,
           plan: parsedPlan,
           approvalRequest: response.approval_request,
           metadata,
         };
 
-        setMessages((prev) => [...prev, assistantMsg]);
-      } catch (err: any) {
-        const errorMessage = err.message || 'Failed to process your approval. Please try again.';
+        if (assistantMsg.threadId) {
+          setCurrentThreadId(assistantMsg.threadId);
+        }
+        setMessages((prev) => {
+          let targetIndex = pendingMessage
+            ? prev.findIndex((message) => message.id === pendingMessage.id)
+            : -1;
+
+          // Fallback to the latest pending approval for this thread if the
+          // captured message was removed or changed while the request ran.
+          if (targetIndex < 0) {
+            for (let index = prev.length - 1; index >= 0; index -= 1) {
+              const message = prev[index];
+              if (
+                message.role === 'assistant' &&
+                message.type === 'approval' &&
+                message.threadId === currentThreadId
+              ) {
+                targetIndex = index;
+                break;
+              }
+            }
+          }
+
+          if (targetIndex < 0) {
+            return [...prev, assistantMsg];
+          }
+          return prev.map((message, index) =>
+            index === targetIndex
+              ? { ...assistantMsg, id: message.id }
+              : message
+          );
+        });
+      } catch (err: unknown) {
+        const errorMessage =
+          err instanceof Error
+            ? err.message
+            : 'Failed to process your approval. Please try again.';
+
         setError(errorMessage);
         console.error('Error in approvePlan:', err);
       } finally {
         setIsLoading(false);
       }
     },
-    [currentThreadId, processResponse]
+    [currentThreadId, messages, processResponse]
   );
 
   return {
@@ -178,6 +283,9 @@ export function useTravelPlanner() {
     error,
     sendMessage,
     approvePlan,
+    currentThreadId,
+    streamEvents,
     setCurrentThreadId,
+    startNewTrip,
   };
 }
