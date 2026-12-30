@@ -3,7 +3,6 @@ services:
   redis:
     image: redis:7-alpine
     container_name: tripmate-redis
-
     restart: unless-stopped
 
     ports:
@@ -28,5 +27,38 @@ services:
       retries: 5
       start_period: 5s
 
+  backend:
+    profiles:
+      - production
+
+    image: ${IMAGE_URI:-tripmate-ai-backend:local}
+    container_name: tripmate-backend
+    restart: unless-stopped
+
+    env_file:
+      - ./backend/.env
+
+    environment:
+      REDIS_URL: redis://redis:6379/0
+
+    depends_on:
+      redis:
+        condition: service_healthy
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
 volumes:
   redis_data:
+    name: tripmate-redis-data
