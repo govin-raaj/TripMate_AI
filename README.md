@@ -1,173 +1,423 @@
-# ✈️ TripMate AI — Multi-Agent Travel Planner (LangGraph + FastAPI + React)
 
-**TripMate AI** is a full-stack, production-deployed AI travel-planning platform powered by a **LangGraph multi-agent system**. It orchestrates specialist agents for flights, hotels, weather, and budget analysis, enforces an **input guardrail** to keep the assistant on-topic, and pauses for **human-in-the-loop approval** before finalizing any itinerary — combining autonomous AI planning with human oversight.
+# ✈️ TripMate AI – Multi-Agent Intelligent Travel Planner
 
-Built as a real-world case study in **agentic AI architecture, LLM orchestration, and serverless deployment engineering**, not just a prototype.
+<p align="center">
+  <strong>An AI-powered multi-agent travel planning system built using LangGraph, MCP, and FastAPI.</strong>
+  <br/>
+  Plan trips, explore destinations, retrieve travel intelligence, and generate personalized itineraries through coordinated AI agents.
+</p>
 
-🔗 **Live demo:** [travelagent-ebon.vercel.app](https://travelagent-ebon.vercel.app/)
-🔗 **Live API:** [mcp-bot-backend.vercel.app](https://mcp-bot-backend.vercel.app/) · [Health check](https://mcp-bot-backend.vercel.app/health)
-
----
-
-## Table of contents
-
-- [Why this project](#why-this-project)
-- [Key features](#key-features)
-- [Architecture](#architecture)
-- [Tech stack](#tech-stack)
-- [Engineering highlights](#engineering-highlights)
-- [Getting started](#getting-started)
-- [API reference](#api-reference)
-- [Project structure](#project-structure)
-- [Roadmap](#roadmap)
-- [License](#license)
+<p align="center">
+  ![Python](https://img.shields.io/badge/Python-3.14-blue?logo=python)
+  ![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-orange)
+  ![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi)
+  ![Redis](https://img.shields.io/badge/Redis-Caching-red?logo=redis)
+  ![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?logo=docker)
+  ![AWS](https://img.shields.io/badge/AWS-EC2%20%7C%20ECR-orange?logo=amazonaws)
+</p>
 
 ---
 
-## Why this project
+## 🚀 Live Demo
 
-Most AI travel-planner demos are a single LLM call wrapped in a chat box. TripMate AI is designed differently: it models trip planning as a **coordinated system of specialist agents** with real guardrails, real state persistence, and a real human checkpoint before anything is finalized — the same patterns used in production agentic systems (supervisor routing, structured output validation, token-budget management, and graceful degradation when live data sources are unavailable).
+| Component | Link |
+|---|---|
+| Frontend | https://travelagent-ebon.vercel.app |
+| Backend API | https://13.203.217.103 |
+| API Documentation | https://13.203.217.103/docs |
 
-## Key features
+## 📌 Overview
 
-- 🧠 **Supervisor-routed multi-agent workflow** built on **LangGraph**, dynamically selecting which specialist agents (flights, hotels, weather, budget, itinerary) a request actually needs
-- 🛡️ **Input guardrail agent** that filters out-of-scope or unsafe requests before any planning work begins
-- 🙋 **Human-in-the-loop approval step** — every draft itinerary pauses for explicit approval or revision feedback before being finalized
-- 🌐 **Live data via MCP (Model Context Protocol) tool calls** for flights/airports, hotels, current weather, and forecasts
-- 💾 **Durable conversation state** using MongoDB-backed LangGraph checkpoints, so a trip-planning thread can be paused and resumed
-- ⚡ **Token-budget-aware LLM calls** with automatic prompt shrinking and retry logic to stay within rate limits without losing response quality
-- ✅ **Structured-output validation** that checks generated itineraries for completeness (flights, hotels, budget, day-by-day plan) before showing them to the user
-- 🎨 **React 19 + TypeScript + Tailwind v4** chat interface for a fast, modern planning experience
+TripMate AI is an intelligent travel planning application powered by a **Supervisor-based Multi-Agent Architecture** using LangGraph.
 
-## Architecture
+Instead of relying on a single LLM call, the system coordinates specialized AI agents to gather travel information, process user requirements, and generate contextual travel recommendations.
+
+The application integrates external APIs through the **Model Context Protocol (MCP)**, uses Redis for distributed caching, and MongoDB for persistent trip management.
+
+It also incorporates Human-in-the-Loop approval workflows, real-time agent execution updates, and structured travel-plan generation.
+
+## ✨ Key Features
+
+### 🤖 Multi-Agent AI Architecture
+- Supervisor-based orchestration using LangGraph.
+- Specialized agents for travel research and destination intelligence.
+- Coordinated agent execution and shared conversational state.
+- Structured travel-plan generation.
+- Human-in-the-Loop (HITL) approval workflows.
+
+### 🔌 MCP Tool Integration
+- Model Context Protocol integration for external tool access.
+- Weather and forecast information.
+- Destination research using Tavily.
+- Flight and aviation-related information through AviationStack.
+- External API integration through specialized tools.
+
+### ⚡ Redis Caching & Performance
+- Distributed Redis caching for reusable API responses.
+- TTL-based cache expiration:
+  - Current weather: 300 seconds.
+  - Weather forecast: 1,800 seconds.
+  - Destination data: 86,400 seconds.
+- Distributed locking to prevent cache stampedes.
+- Cache failure handling and graceful fallback.
+- Centralized cache and API metrics.
+- Seven-day metrics retention using daily Redis buckets.
+
+### 🔄 Real-Time Communication
+- FastAPI REST APIs.
+- Server-Sent Events (SSE) for streaming agent updates.
+- Real-time execution status and progress events.
+- Interactive travel-plan approval workflow.
+
+### 💾 Persistent Trip Management
+- MongoDB-backed trip persistence.
+- Session-scoped saved trips.
+- Create, retrieve, list and delete saved trips.
+- Conversation and agent state persistence.
+
+### ☁️ Cloud Deployment & DevOps
+- Docker-based backend containerization.
+- AWS EC2 deployment.
+- Amazon ECR image registry.
+- GitHub Actions CI/CD pipeline.
+- AWS OIDC authentication.
+- AWS Systems Manager-based remote deployment.
+- Nginx reverse proxy.
+- HTTPS with Let's Encrypt and automated certificate renewal.
+- React frontend deployed on Vercel.
+
+---
+
+## 🏗️ System Architecture
 
 ```mermaid
 flowchart TD
-    U[User request] --> S[Supervisor Agent]
-    S -->|blocked| GB[Guardrail Blocked Response]
-    S -->|routed| FA[Flight Agent]
-    S --> HA[Hotel Agent]
-    S --> WA[Weather Agent]
-    S --> BA[Budget Agent]
-    FA --> IA[Itinerary Agent]
-    HA --> IA
-    WA --> IA
-    BA --> IA
-    IA --> HL{Human Approval}
-    HL -->|approved| FR[Final Response]
-    HL -->|revise| FR
-    GB --> END([End])
-    FR --> END
+    A[React Frontend - Vercel] --> B[Nginx Reverse Proxy - HTTPS]
+    B --> C[FastAPI Backend - AWS EC2]
+
+    C --> D[LangGraph Supervisor]
+
+    D --> E[Travel Research Agent]
+    D --> F[Weather Agent]
+    D --> G[Flight and Hotel Research]
+    D --> H[Budget and Planning]
+
+    E --> I[MCP Tools and External APIs]
+    F --> I
+    G --> I
+    H --> I
+
+    C --> J[Redis Cache]
+    C --> K[MongoDB]
+    D --> L[Human-in-the-Loop Approval]
+
+    M[GitHub Actions] --> N[Amazon ECR]
+    N --> O[AWS SSM Deployment]
+    O --> C
 ```
 
-The supervisor inspects each request, decides which specialist agents are relevant, and routes the LangGraph state machine accordingly. Every run pauses at the human-approval node — the itinerary agent never has the final word.
+## 🧠 Multi-Agent Workflow
 
-## Tech stack
+1. **User Input:** User submits travel requirements through the React interface.
+2. **Supervisor:** LangGraph Supervisor interprets the request and coordinates specialized agents.
+3. **Agent Execution:** Relevant agents gather destination, weather, flight, hotel and budget information.
+4. **Tool Integration:** MCP tools interact with external services and APIs.
+5. **State Management:** LangGraph maintains workflow state and conversation context.
+6. **Plan Generation:** The system produces a structured travel plan.
+7. **Human Approval:** Users can review and approve or provide feedback on generated plans.
+8. **Persistence:** Trip information is stored for subsequent retrieval.
 
-| Layer | Technology |
+---
+
+## 🛠️ Technology Stack
+
+| Category | Technologies |
 |---|---|
-| **Agent orchestration** | LangGraph, LangChain |
-| **LLM** | Groq (`openai/gpt-oss-120b`) via `langchain-groq` |
-| **Tool integration** | MCP (Model Context Protocol) adapters for flights, hotels, weather |
-| **Backend API** | FastAPI, Python 3.12 |
-| **State persistence** | MongoDB Atlas via `langgraph-checkpoint-mongodb` |
-| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4 |
-| **Deployment** | Vercel (serverless Python + static frontend) |
+| Programming Languages | Python, TypeScript |
+| AI / LLM | LangChain, LangGraph |
+| Agent Architecture | Supervisor-based Multi-Agent System |
+| Tool Integration | Model Context Protocol (MCP) |
+| Backend | FastAPI, Uvicorn |
+| Frontend | React, Vite |
+| Database | MongoDB |
+| Caching | Redis |
+| Real-Time Communication | Server-Sent Events |
+| Containerization | Docker, Docker Compose |
+| Cloud | AWS EC2, Amazon ECR, AWS SSM |
+| CI/CD | GitHub Actions, AWS OIDC |
+| Reverse Proxy | Nginx |
+| Security | HTTPS, Let's Encrypt |
 
-## Engineering highlights
+---
 
-A few problems solved along the way that go beyond typical tutorial-level AI apps:
+## 📂 Project Structure
 
-- **Serverless Python + async agent code**: resolved a subtle `nest_asyncio` vs. Python 3.12's `asyncio.run(loop_factory=...)` incompatibility that only surfaced inside Vercel's serverless bootstrap — a class of bug that doesn't show up in local development at all.
-- **Groq TPM-aware request pacing**: a rolling token-bucket rate limiter (`_reserve_tpm`) keeps the app under Groq's tokens-per-minute ceiling across multiple agent calls in a single trip-planning run, with automatic prompt truncation and retries on token-limit errors.
-- **Resilient tool integration**: every MCP tool call (flights, hotels, weather) degrades gracefully to a clearly labeled non-live fallback instead of crashing the whole planning run if a live data source is unavailable.
-- **Structured JSON recovery**: a multi-layer JSON repair pipeline (fenced-block extraction, trailing-comma fixes, Python-literal fallback) recovers usable itinerary data even when the LLM's output isn't perfectly formed.
+```text
+TripMate_AI/
+│
+├── backend/
+│   ├── agents/
+│   ├── services/
+│   ├── tests/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   └── app.py
+│
+├── frontend/
+│   ├── src/
+│   │   ├── api/
+│   │   ├── components/
+│   │   ├── pages/
+│   │   └── types/
+│   ├── package.json
+│   └── vite.config.ts
+│
+├── .github/
+│   └── workflows/
+│       └── backend-ci.yml
+│
+├── compose.yaml
+└── README.md
+```
 
-## Getting started
+---
+
+## ⚙️ Local Setup
 
 ### Prerequisites
 
-- Python 3.12+ and `pip`
+- Python 3.14
 - Node.js and npm
-- A MongoDB connection string (e.g. MongoDB Atlas free tier)
-- A [Groq](https://console.groq.com) API key
+- Docker Desktop
+- MongoDB connection
+- Redis
+- Required external API credentials
 
-### Environment setup
+### 1. Clone the Repository
 
-Create a `.env` file inside `backend/`:
-
-```env
-GROQ_API_KEY=your_groq_api_key
-MONGODB_URI=mongodb://localhost:27017/travel_agent_mcp
-TAVILY_API_KEY=your_tavily_api_key
-AVIATIONSTACK_API_KEY=your_aviationstack_api_key
-OPENWEATHER_API_KEY=your_openweather_api_key
+```bash
+git clone https://github.com/govin-raaj/TripMate_AI.git
+cd TripMate_AI
 ```
 
-### Run the backend
+### 2. Configure Backend
 
 ```bash
 cd backend
+
 python -m venv .venv
-.venv\Scripts\Activate.ps1   # Windows PowerShell
-pip install -r requirements.txt
-python app.py
 ```
 
-Backend runs at `http://127.0.0.1:8000`.
+Activate the virtual environment:
 
-### Run the frontend
+**Windows PowerShell**
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Create a `.env` file inside the backend directory:
+
+```env
+MONGODB_URI=
+REDIS_URL=redis://localhost:6379/0
+
+GROQ_API_KEY=
+OPENWEATHER_API_KEY=
+TAVILY_API_KEY=
+AVIATIONSTACK_API_KEY=
+```
+
+Add any other environment variables required by your backend configuration.
+
+**Never commit actual API keys or credentials.**
+
+### 3. Start Redis
+
+From the project root:
+
+```bash
+docker compose up -d redis
+```
+
+### 4. Start Backend
+
+From the backend directory:
+
+```bash
+uvicorn app:app --reload --host 0.0.0.0 --port 8000
+```
+
+Backend API:
+
+```text
+http://localhost:8000
+```
+
+Swagger documentation:
+
+```text
+http://localhost:8000/docs
+```
+
+### 5. Configure Frontend
+
+Open a separate terminal:
 
 ```bash
 cd frontend
 npm install
+```
+
+Create a `.env` file:
+
+```env
+VITE_API_BASE_URL=http://localhost:8000
+```
+
+Start the frontend:
+
+```bash
 npm run dev
 ```
 
-Frontend runs at `http://localhost:5173`. Set `VITE_API_BASE_URL` in `frontend/.env` if pointing at a non-local backend.
+Frontend:
 
-### Typical workflow
-
-1. Start the backend and frontend.
-2. Describe a trip in the chat ("5 days in Tokyo in December, mid-range budget").
-3. The supervisor routes the request to the relevant specialist agents.
-4. Review the generated draft itinerary.
-5. Approve it, or send revision feedback to regenerate a refined plan.
-
-## API reference
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/travel` | Start a new trip-planning run |
-| `POST` | `/api/travel/approve` | Approve or request revisions on a draft itinerary |
-| `GET` | `/health` | Backend health check |
-
-## Project structure
-
+```text
+http://localhost:5173
 ```
-MCP_bot/
-├── backend/          # FastAPI app, LangGraph workflow, specialist agents, MCP client
-│   ├── app.py         # FastAPI entrypoint and API routes
-│   ├── backend.py      # LangGraph graph definition and agent logic
-│   └── client/         # MCP tool clients (flights, weather)
-├── frontend/         # React + TypeScript + Vite UI
-│   └── src/
-│       ├── api/         # Backend API client
-│       ├── components/  # Chat UI components
-│       └── hooks/       # Travel-planning state hook
-└── LICENSE
-```
-
-## Roadmap
-
-- [ ] Native `async`/`await` agent functions to remove the `nest_asyncio` dependency entirely
-- [ ] Streaming responses for real-time agent progress in the UI
-- [ ] Additional specialist agents (visa requirements, local transit)
-
-## License
-
-Licensed under the MIT License. See [`LICENSE`](./LICENSE) for details.
 
 ---
 
-<p align="center">Built by <a href="https://github.com/govin-raaj">govin-raaj</a> — feedback and contributions welcome.</p>
+## 🔗 API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/travel` | Generate travel plan |
+| POST | `/api/travel/stream` | Stream agent execution events |
+| POST | `/api/travel/approve` | Approve or provide feedback on a plan |
+| GET | `/api/trips` | Retrieve saved trips |
+| GET | `/api/trips/{trip_id}` | Retrieve a specific trip |
+| DELETE | `/api/trips/{trip_id}` | Delete a saved trip |
+| GET | `/health` | Backend health check |
+
+---
+
+## 🧪 Testing
+
+The backend includes automated tests for core services and integrations.
+
+Run the test suite:
+
+```bash
+pytest -m "not external and not outage"
+```
+
+**Verified test result: 17 tests passed**, with 4 tests deselected in the recorded test run.
+
+Test coverage includes:
+
+- Redis connection and caching.
+- Cache TTL expiration.
+- Cache key isolation.
+- Distributed locking.
+- Redis failure handling.
+- Weather and external API integration.
+- Metrics retention.
+
+---
+
+## 🚢 CI/CD and Deployment
+
+TripMate AI uses an automated deployment pipeline:
+
+```mermaid
+flowchart TD
+    A[Push to GitHub Main] --> B[GitHub Actions]
+    B --> C[Run Backend Tests]
+    C --> D[Build Docker Image]
+    D --> E[Push Image to Amazon ECR]
+    E --> F[Store Runtime Config in SSM]
+    F --> G[Trigger EC2 Deployment via SSM]
+    G --> H[Pull Docker Image]
+    H --> I[Deploy with Docker Compose]
+    I --> J[Health Check]
+```
+
+### Deployment Workflow
+
+1. Code changes are pushed to the GitHub `main` branch.
+2. GitHub Actions executes backend automated tests.
+3. Docker builds the backend image.
+4. The image is pushed to Amazon ECR with commit SHA and latest tags.
+5. Production configuration is retrieved securely from AWS Systems Manager Parameter Store.
+6. AWS SSM triggers the deployment script on EC2.
+7. Docker Compose updates the backend container.
+8. Health checks validate the deployed application.
+
+The frontend is independently deployed through Vercel.
+
+---
+
+## 📊 Engineering Highlights
+
+| Metric / Configuration | Implemented Value |
+|---|---:|
+| Automated backend tests passed | 17 |
+| Current weather cache TTL | 300 seconds |
+| Forecast cache TTL | 1,800 seconds |
+| Destination cache TTL | 86,400 seconds |
+| Metrics retention | 7 days |
+| Redis memory limit | 128 MB |
+| Redis eviction policy | noeviction |
+| Backend container port | 8000 |
+| Frontend hosting | Vercel |
+| Backend hosting | AWS EC2 |
+
+*These are implementation and configuration values, not claims of measured latency or performance improvement.*
+
+---
+
+## 🔐 Security Considerations
+
+- Runtime secrets are stored in AWS Systems Manager Parameter Store as SecureString.
+- GitHub Actions authenticates with AWS through OIDC instead of long-lived AWS access keys.
+- Backend and Redis container ports are not publicly exposed.
+- Nginx provides the public HTTPS entry point.
+- Environment files and sensitive credentials are excluded from version control.
+- Redis is configured with bounded memory and persistent storage.
+
+---
+
+## 🔮 Future Improvements
+
+- Add comprehensive latency and throughput benchmarking.
+- Implement observability dashboards for agent execution and external API performance.
+- Add LLM token usage and cost monitoring.
+- Introduce more specialized travel agents.
+- Expand automated integration and end-to-end testing.
+- Improve production infrastructure monitoring and alerting.
+
+---
+
+## 👨‍💻 Author
+
+**Govin Raaj**
+
+B.Tech – Artificial Intelligence and Data Science
+
+- GitHub: [govin-raaj](https://github.com/govin-raaj)
+- Project Repository: [TripMate AI](https://github.com/govin-raaj/TripMate_AI)
+
+---
+
+<p align="center">
+  <strong>Built with Python, LangGraph, MCP and AWS 🚀</strong>
+</p>
